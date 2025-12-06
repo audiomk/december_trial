@@ -1,0 +1,595 @@
+//+------------------------------------------------------------------+
+//|                                           EMA_Candle_Pattern_EA.mq5 |
+//|                                                                      |
+//+------------------------------------------------------------------+
+#property copyright "Trading Bot"
+#property version   "1.00"
+#property strict
+
+// Input parameters
+input double RiskPercent = 1.0;                // Risk per trade (% of account)
+input int EMA_Fast = 23;                       // Fast EMA period
+input int EMA_Slow = 38;                       // Slow EMA period
+input int MagicNumber = 123456;                // Magic number
+input int Slippage = 30;                       // Slippage in points
+input string TradeComment = "EMA_Pattern";     // Trade comment
+input int MinStopPoints = 100;                 // Minimum stop loss in points (0 = broker minimum)
+input double RiskRewardRatio = 3.0;            // Risk:Reward ratio for TP (3 = 3x stop distance)
+
+// Global variables
+int ema_fast_handle;
+int ema_slow_handle;
+double ema_fast[];
+double ema_slow[];
+datetime last_bar_time = 0;
+datetime last_buy_bar = 0;
+datetime last_sell_bar = 0;
+
+//+------------------------------------------------------------------+
+//| Expert initialization function                                     |
+//+------------------------------------------------------------------+
+int OnInit()
+{
+   // Create EMA indicators
+   ema_fast_handle = iMA(_Symbol, PERIOD_CURRENT, EMA_Fast, 0, MODE_EMA, PRICE_CLOSE);
+   ema_slow_handle = iMA(_Symbol, PERIOD_CURRENT, EMA_Slow, 0, MODE_EMA, PRICE_CLOSE);
+   
+   if(ema_fast_handle == INVALID_HANDLE || ema_slow_handle == INVALID_HANDLE)
+   {
+      Print("Error creating EMA indicators");
+      return(INIT_FAILED);
+   }
+   
+   ArraySetAsSeries(ema_fast, true);
+   ArraySetAsSeries(ema_slow, true);
+   
+   // Print broker trading info
+   Print("=== EA Initialization ===");
+   Print("Symbol: ", _Symbol);
+   Print("Broker: ", AccountInfoString(ACCOUNT_COMPANY));
+   Print("Account Balance: ", AccountInfoDouble(ACCOUNT_BALANCE));
+   Print("Min Stop Level: ", SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL), " points");
+   Print("Min Lot: ", SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN));
+   Print("Max Lot: ", SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX));
+   Print("Lot Step: ", SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP));
+   Print("Point: ", _Point);
+   Print("Digits: ", _Digits);
+   Print("========================");
+   
+   return(INIT_SUCCEEDED);
+}
+
+//+------------------------------------------------------------------+
+//| Expert deinitialization function                                   |
+//+------------------------------------------------------------------+
+void OnDeinit(const int reason)
+{
+   IndicatorRelease(ema_fast_handle);
+   IndicatorRelease(ema_slow_handle);
+}
+
+//+------------------------------------------------------------------+
+//| Expert tick function                                               |
+//+------------------------------------------------------------------+
+void OnTick()
+{
+   // Check for new bar
+   datetime current_bar_time = iTime(_Symbol, PERIOD_CURRENT, 0);
+   bool new_bar = (current_bar_time != last_bar_time);
+   
+   if(!new_bar)
+   {
+      // Manage trailing stops on every tick
+      MqlRates rates[];
+      ArraySetAsSeries(rates, true);
+      if(CopyRates(_Symbol, PERIOD_CURRENT, 0, 4, rates) >= 4)
+      {
+         ManageTrailingStop(rates);
+      }
+      return;
+   }
+   
+   last_bar_time = current_bar_time;
+   
+   // Copy EMA values
+   if(CopyBuffer(ema_fast_handle, 0, 0, 3, ema_fast) < 3 ||
+      CopyBuffer(ema_slow_handle, 0, 0, 3, ema_slow) < 3)
+   {
+      Print("Error copying EMA buffers");
+      return;
+   }
+   
+   // Get current candle data
+   MqlRates rates[];
+   ArraySetAsSeries(rates, true);
+   
+   if(CopyRates(_Symbol, PERIOD_CURRENT, 0, 4, rates) < 4)
+   {
+      Print("Error copying rates");
+      return;
+   }
+   
+   // Manage trailing stop for all existing positions
+   ManageTrailingStop(rates);
+   
+   // Check for new trade setups (unlimited orders allowed)
+   CheckBuySetup(rates);
+   CheckSellSetup(rates);
+}
+
+//+------------------------------------------------------------------+
+//| Check for BUY setup                                                |
+//+------------------------------------------------------------------+
+void CheckBuySetup(MqlRates &rates[])
+{
+   // Prevent multiple entries on same bar
+   if(last_buy_bar == rates[1].time)
+      return;
+   
+   // 1. Check if 23EMA is above 38EMA
+   if(ema_fast[0] <= ema_slow[0])
+   {
+      Print("BUY rejected: EMA condition not met. Fast EMA: ", ema_fast[0], " Slow EMA: ", ema_slow[0]);
+      return;
+   }
+   
+   // 2. Check if -2 candle is bullish (completed candle)
+   bool candle_minus2_bullish = (rates[2].close > rates[2].open);
+   
+   // 3. Check if -1 candle is bullish (just completed)
+   bool candle_minus1_bullish = (rates[1].close > rates[1].open);
+   
+   Print("BUY Check - EMA OK: ", (ema_fast[0] > ema_slow[0]), 
+         " | Candle[-2] Bullish: ", candle_minus2_bullish,
+         " | Candle[-1] Bullish: ", candle_minus1_bullish);
+   
+   // Enter market when we have two consecutive bullish candles
+   if(candle_minus2_bullish && candle_minus1_bullish)
+   {
+      // Entry at current market price
+      double entry_price = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+      
+      // Calculate minimum stop loss
+      double stop_loss = CalculateMinimumStopLoss(true, entry_price);
+      
+      // Calculate TP at 3x the stop distance
+      double stop_distance = MathAbs(entry_price - stop_loss);
+      double take_profit = entry_price + (stop_distance * RiskRewardRatio);
+      
+      Print("BUY SETUP DETECTED! Entry: ", entry_price, " SL: ", stop_loss, " TP: ", take_profit, " Distance: ", stop_distance);
+      
+      if(OpenBuyPosition(entry_price, stop_loss, take_profit))
+      {
+         last_buy_bar = rates[1].time;
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Check for SELL setup                                               |
+//+------------------------------------------------------------------+
+void CheckSellSetup(MqlRates &rates[])
+{
+   // Prevent multiple entries on same bar
+   if(last_sell_bar == rates[1].time)
+      return;
+   
+   // 1. Check if 23EMA is below 38EMA
+   if(ema_fast[0] >= ema_slow[0])
+   {
+      Print("SELL rejected: EMA condition not met. Fast EMA: ", ema_fast[0], " Slow EMA: ", ema_slow[0]);
+      return;
+   }
+   
+   // 2. Check if -2 candle is bearish
+   bool candle_minus2_bearish = (rates[2].close < rates[2].open);
+   
+   // 3. Check if -1 candle is bearish
+   bool candle_minus1_bearish = (rates[1].close < rates[1].open);
+   
+   Print("SELL Check - EMA OK: ", (ema_fast[0] < ema_slow[0]), 
+         " | Candle[-2] Bearish: ", candle_minus2_bearish,
+         " | Candle[-1] Bearish: ", candle_minus1_bearish);
+   
+   // Enter market when we have two consecutive bearish candles
+   if(candle_minus2_bearish && candle_minus1_bearish)
+   {
+      // Entry at current market price
+      double entry_price = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+      
+      // Calculate minimum stop loss
+      double stop_loss = CalculateMinimumStopLoss(false, entry_price);
+      
+      // Calculate TP at 3x the stop distance
+      double stop_distance = MathAbs(stop_loss - entry_price);
+      double take_profit = entry_price - (stop_distance * RiskRewardRatio);
+      
+      Print("SELL SETUP DETECTED! Entry: ", entry_price, " SL: ", stop_loss, " TP: ", take_profit, " Distance: ", stop_distance);
+      
+      if(OpenSellPosition(entry_price, stop_loss, take_profit))
+      {
+         last_sell_bar = rates[1].time;
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Calculate Minimum Stop Loss                                        |
+//+------------------------------------------------------------------+
+double CalculateMinimumStopLoss(bool is_buy, double entry_price)
+{
+   // Get broker minimum stop level
+   long stop_level = SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL);
+   
+   // Use user setting or broker minimum
+   int min_stop = (MinStopPoints > 0) ? MinStopPoints : (int)stop_level;
+   
+   // Add some buffer
+   if(min_stop < stop_level)
+      min_stop = (int)stop_level + 10;
+   
+   double stop_distance = min_stop * _Point;
+   double stop_loss;
+   
+   if(is_buy)
+      stop_loss = entry_price - stop_distance;
+   else
+      stop_loss = entry_price + stop_distance;
+   
+   Print("Calculated SL: Entry=", entry_price, " Distance=", stop_distance, " SL=", stop_loss);
+   
+   return stop_loss;
+}
+
+//+------------------------------------------------------------------+
+//| Open Buy Position                                                   |
+//+------------------------------------------------------------------+
+bool OpenBuyPosition(double price, double sl, double tp)
+{
+   // Calculate lot size based on 1% risk
+   double risk_amount = AccountInfoDouble(ACCOUNT_BALANCE) * (RiskPercent / 100.0);
+   double stop_distance = MathAbs(price - sl);
+   
+   if(stop_distance <= 0)
+   {
+      Print("ERROR: Invalid stop distance: ", stop_distance);
+      return false;
+   }
+   
+   double tick_value = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
+   double tick_size = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   
+   if(tick_value == 0 || tick_size == 0)
+   {
+      Print("ERROR: Invalid tick values");
+      return false;
+   }
+   
+   double lot_size = (risk_amount * tick_size) / (stop_distance * tick_value);
+   
+   // Normalize lot size
+   double min_lot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+   double max_lot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
+   double lot_step = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+   lot_size = MathFloor(lot_size / lot_step) * lot_step;
+   lot_size = MathMax(min_lot, MathMin(max_lot, lot_size));
+   
+   // Get current ASK price for entry
+   double ask_price = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   
+   // Normalize prices
+   double normalized_sl = NormalizeDouble(sl, _Digits);
+   double normalized_tp = NormalizeDouble(tp, _Digits);
+   double normalized_price = NormalizeDouble(ask_price, _Digits);
+   
+   Print("Opening BUY: Ask=", normalized_price, " SL=", normalized_sl, " TP=", normalized_tp, " Lot=", lot_size, " Risk=", risk_amount);
+   
+   MqlTradeRequest request;
+   MqlTradeResult result;
+   
+   ZeroMemory(request);
+   ZeroMemory(result);
+   
+   request.action = TRADE_ACTION_DEAL;
+   request.symbol = _Symbol;
+   request.volume = lot_size;
+   request.type = ORDER_TYPE_BUY;
+   request.price = normalized_price;
+   request.sl = normalized_sl;
+   request.tp = normalized_tp;
+   request.deviation = Slippage;
+   request.magic = MagicNumber;
+   request.comment = TradeComment;
+   request.type_filling = ORDER_FILLING_FOK;
+   
+   Print("REQUEST DETAILS: action=", request.action, " symbol=", request.symbol, " type=", request.type, 
+         " volume=", request.volume, " price=", request.price, " sl=", request.sl, " tp=", request.tp);
+   
+   bool sent = OrderSend(request, result);
+   
+   Print("OrderSend result: sent=", sent, " retcode=", result.retcode, " comment=", result.comment, 
+         " order=", result.order, " deal=", result.deal);
+   
+   // Try different filling modes if first fails
+   if(!sent || (result.retcode != TRADE_RETCODE_DONE && result.retcode != TRADE_RETCODE_PLACED))
+   {
+      Print("Trying IOC filling mode...");
+      request.type_filling = ORDER_FILLING_IOC;
+      ZeroMemory(result);
+      sent = OrderSend(request, result);
+      
+      if(!sent || (result.retcode != TRADE_RETCODE_DONE && result.retcode != TRADE_RETCODE_PLACED))
+      {
+         Print("Trying RETURN filling mode...");
+         request.type_filling = ORDER_FILLING_RETURN;
+         ZeroMemory(result);
+         sent = OrderSend(request, result);
+      }
+   }
+   
+   if(result.retcode == TRADE_RETCODE_DONE || result.retcode == TRADE_RETCODE_PLACED)
+   {
+      Print("✓✓✓ BUY ORDER EXECUTED ✓✓✓");
+      Print("Ticket: ", result.order);
+      Print("Deal: ", result.deal);
+      Print("Price: ", result.price);
+      Print("Volume: ", result.volume);
+      Print("Requested SL: ", normalized_sl);
+      Print("Requested TP: ", normalized_tp);
+      
+      // Wait a moment for position to register
+      Sleep(100);
+      
+      // Verify position
+      if(result.deal > 0)
+      {
+         // Try to select position by deal
+         for(int i = 0; i < PositionsTotal(); i++)
+         {
+            ulong ticket = PositionGetTicket(i);
+            if(PositionGetString(POSITION_SYMBOL) == _Symbol && 
+               PositionGetInteger(POSITION_MAGIC) == MagicNumber)
+            {
+               double pos_tp = PositionGetDouble(POSITION_TP);
+               double pos_sl = PositionGetDouble(POSITION_SL);
+               Print("✓ POSITION FOUND: Ticket=", ticket, " TP=", pos_tp, " SL=", pos_sl);
+               
+               // If TP is not set, force set it
+               if(pos_tp == 0)
+               {
+                  Print("⚠ TP NOT SET! Forcing TP modification...");
+                  ModifyPosition(ticket, normalized_sl, normalized_tp);
+               }
+               else
+               {
+                  Print("✓ TP IS SET CORRECTLY!");
+               }
+               break;
+            }
+         }
+      }
+      
+      return true;
+   }
+   else
+   {
+      Print("✗✗✗ BUY FAILED ✗✗✗");
+      Print("Error code: ", result.retcode);
+      Print("Error comment: ", result.comment);
+      return false;
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Open Sell Position                                                  |
+//+------------------------------------------------------------------+
+bool OpenSellPosition(double price, double sl, double tp)
+{
+   // Calculate lot size based on 1% risk
+   double risk_amount = AccountInfoDouble(ACCOUNT_BALANCE) * (RiskPercent / 100.0);
+   double stop_distance = MathAbs(sl - price);
+   
+   if(stop_distance <= 0)
+   {
+      Print("ERROR: Invalid stop distance: ", stop_distance);
+      return false;
+   }
+   
+   double tick_value = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
+   double tick_size = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   
+   if(tick_value == 0 || tick_size == 0)
+   {
+      Print("ERROR: Invalid tick values");
+      return false;
+   }
+   
+   double lot_size = (risk_amount * tick_size) / (stop_distance * tick_value);
+   
+   // Normalize lot size
+   double min_lot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+   double max_lot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
+   double lot_step = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+   lot_size = MathFloor(lot_size / lot_step) * lot_step;
+   lot_size = MathMax(min_lot, MathMin(max_lot, lot_size));
+   
+   // Get current BID price for entry
+   double bid_price = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   
+   // Normalize prices
+   double normalized_sl = NormalizeDouble(sl, _Digits);
+   double normalized_tp = NormalizeDouble(tp, _Digits);
+   double normalized_price = NormalizeDouble(bid_price, _Digits);
+   
+   Print("Opening SELL: Bid=", normalized_price, " SL=", normalized_sl, " TP=", normalized_tp, " Lot=", lot_size, " Risk=", risk_amount);
+   
+   MqlTradeRequest request;
+   MqlTradeResult result;
+   
+   ZeroMemory(request);
+   ZeroMemory(result);
+   
+   request.action = TRADE_ACTION_DEAL;
+   request.symbol = _Symbol;
+   request.volume = lot_size;
+   request.type = ORDER_TYPE_SELL;
+   request.price = normalized_price;
+   request.sl = normalized_sl;
+   request.tp = normalized_tp;
+   request.deviation = Slippage;
+   request.magic = MagicNumber;
+   request.comment = TradeComment;
+   request.type_filling = ORDER_FILLING_FOK;
+   
+   Print("REQUEST DETAILS: action=", request.action, " symbol=", request.symbol, " type=", request.type, 
+         " volume=", request.volume, " price=", request.price, " sl=", request.sl, " tp=", request.tp);
+   
+   bool sent = OrderSend(request, result);
+   
+   Print("OrderSend result: sent=", sent, " retcode=", result.retcode, " comment=", result.comment, 
+         " order=", result.order, " deal=", result.deal);
+   
+   // Try different filling modes if first fails
+   if(!sent || (result.retcode != TRADE_RETCODE_DONE && result.retcode != TRADE_RETCODE_PLACED))
+   {
+      Print("Trying IOC filling mode...");
+      request.type_filling = ORDER_FILLING_IOC;
+      ZeroMemory(result);
+      sent = OrderSend(request, result);
+      
+      if(!sent || (result.retcode != TRADE_RETCODE_DONE && result.retcode != TRADE_RETCODE_PLACED))
+      {
+         Print("Trying RETURN filling mode...");
+         request.type_filling = ORDER_FILLING_RETURN;
+         ZeroMemory(result);
+         sent = OrderSend(request, result);
+      }
+   }
+   
+   if(result.retcode == TRADE_RETCODE_DONE || result.retcode == TRADE_RETCODE_PLACED)
+   {
+      Print("✓✓✓ SELL ORDER EXECUTED ✓✓✓");
+      Print("Ticket: ", result.order);
+      Print("Deal: ", result.deal);
+      Print("Price: ", result.price);
+      Print("Volume: ", result.volume);
+      Print("Requested SL: ", normalized_sl);
+      Print("Requested TP: ", normalized_tp);
+      
+      // Wait a moment for position to register
+      Sleep(100);
+      
+      // Verify position
+      if(result.deal > 0)
+      {
+         // Try to select position by deal
+         for(int i = 0; i < PositionsTotal(); i++)
+         {
+            ulong ticket = PositionGetTicket(i);
+            if(PositionGetString(POSITION_SYMBOL) == _Symbol && 
+               PositionGetInteger(POSITION_MAGIC) == MagicNumber)
+            {
+               double pos_tp = PositionGetDouble(POSITION_TP);
+               double pos_sl = PositionGetDouble(POSITION_SL);
+               Print("✓ POSITION FOUND: Ticket=", ticket, " TP=", pos_tp, " SL=", pos_sl);
+               
+               // If TP is not set, force set it
+               if(pos_tp == 0)
+               {
+                  Print("⚠ TP NOT SET! Forcing TP modification...");
+                  ModifyPosition(ticket, normalized_sl, normalized_tp);
+               }
+               else
+               {
+                  Print("✓ TP IS SET CORRECTLY!");
+               }
+               break;
+            }
+         }
+      }
+      
+      return true;
+   }
+   else
+   {
+      Print("✗✗✗ SELL FAILED ✗✗✗");
+      Print("Error code: ", result.retcode);
+      Print("Error comment: ", result.comment);
+      return false;
+   }
+}
+
+
+
+//+------------------------------------------------------------------+
+//| Manage Trailing Stop                                               |
+//+------------------------------------------------------------------+
+void ManageTrailingStop(MqlRates &rates[])
+{
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(PositionSelectByTicket(ticket))
+      {
+         if(PositionGetString(POSITION_SYMBOL) == _Symbol &&
+            PositionGetInteger(POSITION_MAGIC) == MagicNumber)
+         {
+            ENUM_POSITION_TYPE type = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+            double current_sl = PositionGetDouble(POSITION_SL);
+            double new_sl = 0;
+            
+            // Trailing stop is 2 candles behind current candle
+            // Current = rates[0], so 2 behind = rates[2]
+            if(type == POSITION_TYPE_BUY)
+            {
+               new_sl = rates[2].low;
+               
+               // Only update if new SL is higher than current SL
+               if(new_sl > current_sl)
+               {
+                  ModifyPosition(ticket, new_sl, 0);
+               }
+            }
+            else if(type == POSITION_TYPE_SELL)
+            {
+               new_sl = rates[2].high;
+               
+               // Only update if new SL is lower than current SL
+               if(new_sl < current_sl || current_sl == 0)
+               {
+                  ModifyPosition(ticket, new_sl, 0);
+               }
+            }
+         }
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Modify Position                                                     |
+//+------------------------------------------------------------------+
+bool ModifyPosition(ulong ticket, double sl, double tp)
+{
+   MqlTradeRequest request = {};
+   MqlTradeResult result = {};
+   
+   ZeroMemory(request);
+   ZeroMemory(result);
+   
+   request.action = TRADE_ACTION_SLTP;
+   request.position = ticket;
+   request.symbol = _Symbol;
+   request.sl = NormalizeDouble(sl, _Digits);
+   request.tp = NormalizeDouble(tp, _Digits);
+   
+   if(OrderSend(request, result))
+   {
+      Print("Position modified successfully. Ticket: ", ticket, " New SL: ", sl, " New TP: ", tp);
+      return true;
+   }
+   else
+   {
+      Print("Error modifying position: ", result.retcode, " - ", result.comment);
+      return false;
+   }
+}
