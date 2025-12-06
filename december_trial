@@ -10,6 +10,7 @@
 input double RiskPercent = 1.0;                // Risk per trade (% of account)
 input int EMA_Fast = 23;                       // Fast EMA period
 input int EMA_Slow = 38;                       // Slow EMA period
+input int EMA_Long = 200;                      // Long EMA period
 input int MagicNumber = 123456;                // Magic number
 input int Slippage = 30;                       // Slippage in points
 input string TradeComment = "EMA_Pattern";     // Trade comment
@@ -19,8 +20,10 @@ input double RiskRewardRatio = 3.0;            // Risk:Reward ratio for TP (3 = 
 // Global variables
 int ema_fast_handle;
 int ema_slow_handle;
+int ema_long_handle;
 double ema_fast[];
 double ema_slow[];
+double ema_long[];
 datetime last_bar_time = 0;
 datetime last_buy_bar = 0;
 datetime last_sell_bar = 0;
@@ -33,8 +36,9 @@ int OnInit()
    // Create EMA indicators
    ema_fast_handle = iMA(_Symbol, PERIOD_CURRENT, EMA_Fast, 0, MODE_EMA, PRICE_CLOSE);
    ema_slow_handle = iMA(_Symbol, PERIOD_CURRENT, EMA_Slow, 0, MODE_EMA, PRICE_CLOSE);
+   ema_long_handle = iMA(_Symbol, PERIOD_CURRENT, EMA_Long, 0, MODE_EMA, PRICE_CLOSE);
    
-   if(ema_fast_handle == INVALID_HANDLE || ema_slow_handle == INVALID_HANDLE)
+   if(ema_fast_handle == INVALID_HANDLE || ema_slow_handle == INVALID_HANDLE || ema_long_handle == INVALID_HANDLE)
    {
       Print("Error creating EMA indicators");
       return(INIT_FAILED);
@@ -42,6 +46,7 @@ int OnInit()
    
    ArraySetAsSeries(ema_fast, true);
    ArraySetAsSeries(ema_slow, true);
+   ArraySetAsSeries(ema_long, true);
    
    // Print broker trading info
    Print("=== EA Initialization ===");
@@ -66,6 +71,7 @@ void OnDeinit(const int reason)
 {
    IndicatorRelease(ema_fast_handle);
    IndicatorRelease(ema_slow_handle);
+   IndicatorRelease(ema_long_handle);
 }
 
 //+------------------------------------------------------------------+
@@ -93,7 +99,8 @@ void OnTick()
    
    // Copy EMA values
    if(CopyBuffer(ema_fast_handle, 0, 0, 3, ema_fast) < 3 ||
-      CopyBuffer(ema_slow_handle, 0, 0, 3, ema_slow) < 3)
+      CopyBuffer(ema_slow_handle, 0, 0, 3, ema_slow) < 3 ||
+      CopyBuffer(ema_long_handle, 0, 0, 3, ema_long) < 3)
    {
       Print("Error copying EMA buffers");
       return;
@@ -126,10 +133,10 @@ void CheckBuySetup(MqlRates &rates[])
    if(last_buy_bar == rates[1].time)
       return;
    
-   // 1. Check if 23EMA is above 38EMA
-   if(ema_fast[0] <= ema_slow[0])
+   // 1. Check if 23EMA > 38EMA > 200EMA
+   if(ema_fast[0] <= ema_slow[0] || ema_slow[0] <= ema_long[0])
    {
-      Print("BUY rejected: EMA condition not met. Fast EMA: ", ema_fast[0], " Slow EMA: ", ema_slow[0]);
+      Print("BUY rejected: EMA condition not met. Fast EMA: ", ema_fast[0], " Slow EMA: ", ema_slow[0], " Long EMA: ", ema_long[0]);
       return;
    }
    
@@ -174,10 +181,10 @@ void CheckSellSetup(MqlRates &rates[])
    if(last_sell_bar == rates[1].time)
       return;
    
-   // 1. Check if 23EMA is below 38EMA
-   if(ema_fast[0] >= ema_slow[0])
+   // 1. Check if 23EMA < 38EMA < 200EMA
+   if(ema_fast[0] >= ema_slow[0] || ema_slow[0] >= ema_long[0])
    {
-      Print("SELL rejected: EMA condition not met. Fast EMA: ", ema_fast[0], " Slow EMA: ", ema_slow[0]);
+      Print("SELL rejected: EMA condition not met. Fast EMA: ", ema_fast[0], " Slow EMA: ", ema_slow[0], " Long EMA: ", ema_long[0]);
       return;
    }
    
@@ -547,7 +554,8 @@ void ManageTrailingStop(MqlRates &rates[])
                // Only update if new SL is higher than current SL
                if(new_sl > current_sl)
                {
-                  ModifyPosition(ticket, new_sl, 0);
+                  double current_tp = PositionGetDouble(POSITION_TP);
+                  ModifyPosition(ticket, new_sl, current_tp);
                }
             }
             else if(type == POSITION_TYPE_SELL)
@@ -557,7 +565,8 @@ void ManageTrailingStop(MqlRates &rates[])
                // Only update if new SL is lower than current SL
                if(new_sl < current_sl || current_sl == 0)
                {
-                  ModifyPosition(ticket, new_sl, 0);
+                  double current_tp = PositionGetDouble(POSITION_TP);
+                  ModifyPosition(ticket, new_sl, current_tp);
                }
             }
          }
